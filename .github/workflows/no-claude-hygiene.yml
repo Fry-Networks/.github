@@ -1,0 +1,76 @@
+name: No-Claude Commit and PR Hygiene
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  workflow_call:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  no-claude-hygiene:
+    name: Enforce No-Claude Author, Trailer, and PR Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check commits and PR metadata
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BASE_SHA}" ] && [ "${BASE_SHA}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            RANGE="${BASE_SHA}..${HEAD_SHA}"
+          else
+            RANGE="${HEAD_SHA}~1..${HEAD_SHA}"
+          fi
+          if [ -f ".github/scripts/check_no_claude_hygiene.py" ]; then
+            python3 .github/scripts/check_no_claude_hygiene.py --range "${RANGE}"
+          else
+            python3 - "${RANGE}" <<'PY'
+          import os, re, subprocess, sys
+          rev_range = sys.argv[1]
+          id_re = re.compile(r"(noreply@anthropic\.com|@anthropic\.com|\bclaude\b|\banthropic\b)", re.I)
+          tr_re = re.compile(r"(?im)^\s*(co-authored-by|signed-off-by|authored-by|generated-by|assisted-by)\s*:.*(claude|anthropic|noreply@anthropic\.com)")
+          at_re = re.compile(r"(?i)(generated\s+(with|by)\s+claude|claude\s+code|noreply@anthropic\.com|co-authored-by\s*:\s*.*(claude|anthropic))")
+          fmt = "%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e"
+          try:
+              out = subprocess.check_output(["git", "log", f"--format={fmt}", rev_range], text=True)
+          except subprocess.CalledProcessError:
+              out = subprocess.check_output(["git", "log", "-n1", f"--format={fmt}"], text=True)
+          violations = []
+          for entry in out.split("\x1e"):
+              entry = entry.strip("\n")
+              if not entry:
+                  continue
+              parts = entry.split("\x1f", 5)
+              if len(parts) != 6:
+                  continue
+              sha, an, ae, cn, ce, msg = parts
+              for k, v in (("author_name", an), ("author_email", ae), ("committer_name", cn), ("committer_email", ce)):
+                  if id_re.search(v):
+                      violations.append(f"{sha[:12]}: forbidden {k}: {v!r}")
+              if tr_re.search(msg) or at_re.search(msg):
+                  violations.append(f"{sha[:12]}: forbidden Claude/Anthropic trailer or attribution")
+          for k in ("PR_TITLE", "PR_BODY"):
+              val = os.environ.get(k, "")
+              if tr_re.search(val) or at_re.search(val):
+                  violations.append(f"{k}: forbidden Claude/Anthropic attribution")
+          if violations:
+              for v in violations:
+                  print(f"HYGIENE VIOLATION: {v}", file=sys.stderr)
+              sys.exit(1)
+          print("No-Claude commit/PR hygiene check passed.")
+          PY
+          fi
